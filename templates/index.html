@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SignSence — Gesture Recognition</title>
+  <style>
+    :root {
+      --bg: #0c1015;
+      --surface: #141a22;
+      --surface-2: #1c2430;
+      --border: #263140;
+      --text: #eef2f6;
+      --muted: #93a1b3;
+      --accent: #38d39f;
+      --accent-2: #38bdf8;
+      --warn: #f5b942;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      letter-spacing: 0.01em;
+    }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badge {
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--accent); border-color: rgba(56, 211, 159, 0.35); }
+    .badge.two { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.4); }
+    main {
+      flex: 1;
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(280px, 1fr);
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #080b0f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .stage video, .stage img, .stage canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .stage canvas { z-index: 2; pointer-events: none; }
+    .stage img { display: none; object-fit: contain; background: #080b0f; }
+    .stage .placeholder {
+      color: var(--muted);
+      text-align: center;
+      padding: 24px;
+      font-size: 0.95rem;
+    }
+    .mirrored { transform: scaleX(-1); }
+    .controls {
+      padding: 14px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button, .file-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #071912;
+      border-color: transparent;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    label.toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-left: auto;
+      cursor: pointer;
+    }
+    .panel { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+    .pred-label {
+      font-size: 1.35rem;
+      font-weight: 700;
+      line-height: 1.25;
+      min-height: 2.5rem;
+      color: var(--text);
+    }
+    .pred-label.uncertain { color: var(--warn); }
+    .meta-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 120ms ease;
+    }
+    .top3 { display: flex; flex-direction: column; gap: 10px; }
+    .top3-item { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; }
+    .top3-head { display: flex; justify-content: space-between; gap: 8px; }
+    .top3-bar { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+    .top3-bar > div { height: 100%; background: var(--accent-2); }
+    .status-note { font-size: 0.82rem; color: var(--muted); line-height: 1.45; }
+    .error { color: var(--danger); font-size: 0.85rem; min-height: 1.1rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SignSence</h1>
+    <div class="badges">
+      <span id="modeBadge" class="badge">Mode: Ready</span>
+      <span id="handsBadge" class="badge">Hands: 0</span>
+      <span id="latencyBadge" class="badge">Latency: -- ms</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="stage" id="stage">
+        <div class="placeholder" id="placeholder">
+          Click <strong>Start Camera</strong> for live two-hand gesture recognition, or upload a photo.
+        </div>
+        <video id="video" playsinline muted class="mirrored"></video>
+        <img id="previewImg" alt="Uploaded preview" />
+        <canvas id="overlay"></canvas>
+      </div>
+      <div class="controls">
+        <button id="startBtn" class="primary">Start Camera</button>
+        <button id="stopBtn" disabled>Stop</button>
+        <label class="file-btn">
+          Upload Image
+          <input id="fileInput" type="file" accept="image/*" hidden />
+        </label>
+        <label class="toggle">
+          <input id="mirrorToggle" type="checkbox" checked />
+          Mirror view
+        </label>
+      </div>
+    </section>
+
+    <aside class="card panel">
+      <div>
+        <div class="meta-row" style="margin-bottom: 6px;">
+          <span>Prediction</span>
+          <span id="confText">0.0%</span>
+        </div>
+        <div id="predLabel" class="pred-label">Waiting for input…</div>
+        <div class="bar-track" style="margin-top: 8px;">
+          <div id="confBar" class="bar-fill"></div>
+        </div>
+      </div>
+
+      <div>
+        <div class="meta-row" style="margin-bottom: 8px;">
+          <span>Top 3 Candidates</span>
+          <span>Smoothed</span>
+        </div>
+        <div id="top3" class="top3"></div>
+      </div>
+
+      <div id="errorBox" class="error"></div>
+    </aside>
+  </main>
+
+  <script>
+    const CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],[0,17]
+    ];
+
+    const video = document.getElementById("video");
+    const previewImg = document.getElementById("previewImg");
+    const overlay = document.getElementById("overlay");
+    const ctx = overlay.getContext("2d");
+    const placeholder = document.getElementById("placeholder");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const fileInput = document.getElementById("fileInput");
+    const mirrorToggle = document.getElementById("mirrorToggle");
+    const predLabel = document.getElementById("predLabel");
+    const confText = document.getElementById("confText");
+    const confBar = document.getElementById("confBar");
+    const top3El = document.getElementById("top3");
+    const modeBadge = document.getElementById("modeBadge");
+    const handsBadge = document.getElementById("handsBadge");
+    const latencyBadge = document.getElementById("latencyBadge");
+    const errorBox = document.getElementById("errorBox");
+
+    const captureCanvas = document.createElement("canvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    let stream = null;
+    let running = false;
+    let inFlight = false;
+    let timerId = null;
+    let emaProbs = null;
+    let lastHandCount = 0;
+    let noHandCount = 0;
+    const EMA_ALPHA = 0.4;
+    const THRESHOLD = 0.45;
+
+    function syncMirror() {
+      video.classList.toggle("mirrored", mirrorToggle.checked);
+    }
+    mirrorToggle.addEventListener("change", syncMirror);
+
+    function resizeOverlay() {
+      const rect = overlay.getBoundingClientRect();
+      overlay.width = Math.max(1, Math.round(rect.width));
+      overlay.height = Math.max(1, Math.round(rect.height));
+    }
+    window.addEventListener("resize", resizeOverlay);
+    resizeOverlay();
+
+    function drawOverlay(data, mirrored) {
+      resizeOverlay();
+      const w = overlay.width;
+      const h = overlay.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const mapX = (x) => (mirrored ? (1 - x) : x) * w;
+      const mapY = (y) => y * h;
+
+      if (data.crop_box) {
+        const x1 = mapX(data.crop_box.x1);
+        const x2 = mapX(data.crop_box.x2);
+        const left = Math.min(x1, x2);
+        const top = mapY(data.crop_box.y1);
+        const bw = Math.abs(x2 - x1);
+        const bh = mapY(data.crop_box.y2) - top;
+        ctx.strokeStyle = "rgba(245, 185, 66, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(left, top, bw, bh);
+      }
+
+      const palette = [
+        { bone: "#38d39f", dot: "#f97316" },
+        { bone: "#38bdf8", dot: "#e879f9" },
+      ];
+      (data.landmarks || []).forEach((hand, hIdx) => {
+        const colors = palette[hIdx % palette.length];
+        ctx.strokeStyle = colors.bone;
+        ctx.lineWidth = 2.5;
+        CONNECTIONS.forEach(([a, b]) => {
+          ctx.beginPath();
+          ctx.moveTo(mapX(hand[a].x), mapY(hand[a].y));
+          ctx.lineTo(mapX(hand[b].x), mapY(hand[b].y));
+          ctx.stroke();
+        });
+        ctx.fillStyle = colors.dot;
+        hand.forEach((pt) => {
+          ctx.beginPath();
+          ctx.arc(mapX(pt.x), mapY(pt.y), 4, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      });
+    }
+
+    function updateUI(data, useSmoothing) {
+      errorBox.textContent = "";
+      modeBadge.textContent = `Mode: ${data.mode}`;
+      handsBadge.textContent = `Hands: ${data.hands_detected}`;
+      handsBadge.className = "badge " + (data.hands_detected >= 2 ? "two" : data.hands_detected === 1 ? "ok" : "");
+      latencyBadge.textContent = `Latency: ${data.latency_ms} ms`;
+
+      if (data.hands_detected === 0) {
+        emaProbs = null;
+        lastHandCount = 0;
+        noHandCount = 0;
+        predLabel.textContent = "Show a hand to predict";
+        predLabel.classList.remove("uncertain");
+        confText.textContent = "0.0%";
+        confBar.style.width = "0%";
+        top3El.innerHTML = "";
+        return;
+      }
+
+      let top3 = data.top3 || [];
+      if (useSmoothing && data.probs && data.class_names) {
+        noHandCount = 0;
+        const bucket = data.hands_detected >= 2 ? 2 : 1;
+        if (bucket !== lastHandCount) {
+          // Reset smoothing when switching between 1-hand and 2-hand mode
+          emaProbs = null;
+          lastHandCount = bucket;
+        }
+
+        if (!emaProbs || emaProbs.length !== data.probs.length) {
+          emaProbs = data.probs.slice();
+        } else {
+          for (let i = 0; i < data.probs.length; i++) {
+            emaProbs[i] = EMA_ALPHA * data.probs[i] + (1 - EMA_ALPHA) * emaProbs[i];
+          }
+        }
+        top3 = emaProbs
+          .map((p, idx) => ({ label: data.class_names[idx], confidence: p }))
+          .sort((a, b) => b.confidence - a.confidence)
+          .slice(0, 3);
+      }
+
+      if (!top3.length) return;
+      const best = top3[0];
+      const uncertain = best.confidence < THRESHOLD;
+      const pct = `${(best.confidence * 100).toFixed(1)}%`;
+
+      predLabel.textContent = (useSmoothing && data.hands_detected === 0 && !emaProbs)
+        ? "Show a hand to predict"
+        : (uncertain ? `Uncertain: ${best.label}` : best.label);
+      predLabel.classList.toggle("uncertain", uncertain && data.hands_detected > 0);
+      confText.textContent = pct;
+      confBar.style.width = `${Math.min(100, best.confidence * 100)}%`;
+
+      top3El.textContent = "";
+      top3.forEach((item) => {
+        const pctVal = (item.confidence * 100).toFixed(1);
+        const row = document.createElement("div");
+        row.className = "top3-item";
+        const head = document.createElement("div");
+        head.className = "top3-head";
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = item.label;
+        const pctSpan = document.createElement("span");
+        pctSpan.textContent = `${pctVal}%`;
+        head.append(nameSpan, pctSpan);
+        const bar = document.createElement("div");
+        bar.className = "top3-bar";
+        const fill = document.createElement("div");
+        fill.style.width = `${Math.min(100, item.confidence * 100)}%`;
+        bar.appendChild(fill);
+        row.append(head, bar);
+        top3El.appendChild(row);
+      });
+    }
+
+    async function sendBlob(blob, mirrored, useSmoothing) {
+      const form = new FormData();
+      form.append("image", blob, "frame.jpg");
+      const ctrl = new AbortController();
+      const timeout = setTimeout(() => ctrl.abort(), 15000);
+      try {
+        const resp = await fetch(`/api/predict?threshold=${THRESHOLD}`, {
+          method: "POST",
+          body: form,
+          signal: ctrl.signal,
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        drawOverlay(data, mirrored);
+        updateUI(data, useSmoothing);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    async function captureAndPredict() {
+      if (!running || inFlight || video.readyState < 2) return;
+      inFlight = true;
+      try {
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 480;
+        const scale = Math.min(1, 640 / Math.max(vw, vh));
+        captureCanvas.width = Math.round(vw * scale);
+        captureCanvas.height = Math.round(vh * scale);
+        captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+
+        const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.8));
+        if (blob) await sendBlob(blob, mirrorToggle.checked, true);
+      } catch (err) {
+        errorBox.textContent = err.name === "AbortError" ? "Request timed out — retrying…" : err.message;
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    async function startCamera() {
+      errorBox.textContent = "";
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        errorBox.textContent =
+          "Camera requires a secure context (https:// or http://localhost:8000). " +
+          "Open http://localhost:8000 locally, deploy on Render (HTTPS), or use Upload Image.";
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        video.srcObject = stream;
+        await video.play();
+        if (video.videoWidth && video.videoHeight) {
+          document.getElementById("stage").style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+        }
+        video.style.display = "block";
+        previewImg.style.display = "none";
+        placeholder.style.display = "none";
+        syncMirror();
+        emaProbs = null;
+        running = true;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        timerId = setInterval(captureAndPredict, 220);
+      } catch (err) {
+        errorBox.textContent = `Camera error: ${err.message}`;
+      }
+    }
+
+    function stopCamera() {
+      running = false;
+      if (timerId) { clearInterval(timerId); timerId = null; }
+      if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+      video.srcObject = null;
+      video.style.display = "none";
+      placeholder.style.display = "block";
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    startBtn.addEventListener("click", startCamera);
+    stopBtn.addEventListener("click", stopCamera);
+
+    let previewUrl = null;
+    fileInput.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      stopCamera();
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = URL.createObjectURL(file);
+      previewImg.onload = () => {
+        if (previewImg.naturalWidth && previewImg.naturalHeight) {
+          document.getElementById("stage").style.aspectRatio =
+            `${previewImg.naturalWidth} / ${previewImg.naturalHeight}`;
+        }
+        resizeOverlay();
+      };
+      previewImg.src = previewUrl;
+      previewImg.style.display = "block";
+      placeholder.style.display = "none";
+      emaProbs = null;
+      lastHandCount = 0;
+      try {
+        await sendBlob(file, false, false);
+      } catch (err) {
+        errorBox.textContent = err.message;
+      }
+    });
+  </script>
+</body>
+</html>

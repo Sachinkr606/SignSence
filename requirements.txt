@@ -1,0 +1,7 @@
+flask>=3.0,<4
+gunicorn>=22.0,<28
+tensorflow-cpu>=2.16,<3; sys_platform == "linux"
+tensorflow>=2.16,<3; sys_platform != "linux"
+mediapipe>=1.5,<2
+opencv-python-headless>=4.10,<6
+numpy>=2,<2.3
