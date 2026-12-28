@@ -272,9 +272,9 @@
     let emaProbs = null;
     let lastHandCount = 0;
     let previewUrl = null;
-    const EMA_ALPHA = 0.4;
+    const EMA_ALPHA = 0.55;
     const THRESHOLD = 0.45;
-    const SEND_INTERVAL_MS = 220;
+    const SEND_INTERVAL_MS = 90;
 
     async function ensureLandmarker(mode) {
       if (mode === "VIDEO" && videoLandmarker) return videoLandmarker;
@@ -447,7 +447,7 @@
       });
     }
 
-    async function classifyHands(sourceEl, frameW, frameH, result, useSmoothing) {
+    async function classifyHands(sourceEl, frameW, frameH, result, useSmoothing, includeImage = false) {
       const landmarksList = result.landmarks || [];
       if (!landmarksList.length) {
         resetNoHand();
@@ -458,9 +458,6 @@
       const cropBoxNorm = { x1: crop.x1 / frameW, y1: crop.y1 / frameH, x2: crop.x2 / frameW, y2: crop.y2 / frameH };
       const handedness = (result.handedness || []).map((h) => (h && h[0] ? h[0].categoryName : ""));
 
-      cropCtx.drawImage(sourceEl, crop.x1, crop.y1, crop.x2 - crop.x1, crop.y2 - crop.y1, 0, 0, 224, 224);
-      const blob = await new Promise((resolve) => cropCanvas.toBlob(resolve, "image/jpeg", 0.8));
-
       const form = new FormData();
       form.append("meta", JSON.stringify({
         landmarks: landmarksList.map((h) => h.map((p) => ({ x: p.x, y: p.y, z: p.z }))),
@@ -469,7 +466,11 @@
         frame_height: frameH,
         crop_box: cropBoxNorm,
       }));
-      if (blob) form.append("image", blob, "crop.jpg");
+      if (includeImage) {
+        cropCtx.drawImage(sourceEl, crop.x1, crop.y1, crop.x2 - crop.x1, crop.y2 - crop.y1, 0, 0, 224, 224);
+        const blob = await new Promise((resolve) => cropCanvas.toBlob(resolve, "image/jpeg", 0.8));
+        if (blob) form.append("image", blob, "crop.jpg");
+      }
 
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 15000);
@@ -594,7 +595,7 @@
         const crop = landmarksList.length ? computeCropBox(landmarksList, w, h) : null;
         const cropNorm = crop ? { x1: crop.x1 / w, y1: crop.y1 / h, x2: crop.x2 / w, y2: crop.y2 / h } : null;
         drawOverlay(landmarksList, cropNorm, false);
-        await classifyHands(previewImg, w, h, result, false);
+        await classifyHands(previewImg, w, h, result, false, true);
       } catch (err) {
         errorBox.textContent = err.message;
       }
