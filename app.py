@@ -618,8 +618,137 @@ def health():
     )
 
 
+def _get_classifiers_runtime():
+    """Load only the TFLite/Keras classifiers (no MediaPipe needed for browser-landmark requests)."""
+    global _PREDICTOR, _CLASS_NAMES, _MODE_LABEL
+    if _PREDICTOR is not None:
+        return _PREDICTOR, _CLASS_NAMES, _MODE_LABEL
+
+    with _STATE_LOCK:
+        if _PREDICTOR is not None:
+            return _PREDICTOR, _CLASS_NAMES, _MODE_LABEL
+
+        cnn_backend, landmark_backend, class_names = load_classifiers()
+        predictor = HybridPredictor(
+            cnn_backend, landmark_backend, class_names=class_names
+        )
+        _CLASS_NAMES = class_names
+        _PREDICTOR = predictor
+        _MODE_LABEL = "Hybrid (LM+CNN)" if landmark_backend is not None else "CNN (Hand-Crop)"
+        return _PREDICTOR, _CLASS_NAMES, _MODE_LABEL
+
+
+def _predict_from_browser_landmarks(meta: dict, crop_rgb: np.ndarray | None, threshold: float):
+    """Run hybrid inference using landmarks already extracted in the browser (no MediaPipe on server)."""
+    t0 = time.perf_counter()
+    raw_hands = meta.get("landmarks") or []
+    raw_handed = meta.get("handedness") or []
+    frame_w = float(meta.get("frame_width") or 1.0)
+    frame_h = float(meta.get("frame_height") or 1.0)
+
+    predictor, class_names, mode_label = _get_classifiers_runtime()
+    n_hands = min(len(raw_hands), 2)
+    if n_hands == 0:
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return jsonify(
+            {
+                "label": None,
+                "confidence": 0.0,
+                "uncertain": False,
+                "hands_detected": 0,
+                "mode": "No Hand Detected",
+                "top3": [],
+                "probs": [],
+                "class_names": class_names,
+                "landmarks": [],
+                "crop_box": None,
+                "latency_ms": round(latency_ms, 1),
+            }
+        )
+
+    aspect = frame_w / frame_h if frame_h > 0 else 1.0
+    coords = np.zeros((2, 21, 3), dtype=np.float32)
+    handed = np.zeros(2, dtype=np.int8)
+    order = sorted(range(n_hands), key=lambda h: float(raw_hands[h][0]["x"]))
+    for slot, h_idx in enumerate(order):
+        for lm_i, pt in enumerate(raw_hands[h_idx][:21]):
+            coords[slot, lm_i] = (float(pt["x"]) * aspect, float(pt["y"]), float(pt.get("z", 0.0)) * aspect)
+        if h_idx < len(raw_handed) and raw_handed[h_idx]:
+            cat = str(raw_handed[h_idx])
+            handed[slot] = 1 if cat == "Left" else 2
+
+    feat = extract_landmark_features(coords, handed, n_hands)
+    with _INFER_LOCK:
+        lm_probs = predictor._infer_lm(np.expand_dims(feat, axis=0)) if predictor._infer_lm is not None else None
+        cnn_probs = None
+        if crop_rgb is not None and crop_rgb.size > 0:
+            interp_mode = cv2.INTER_AREA if max(crop_rgb.shape[:2]) > IMAGE_SIZE[0] else cv2.INTER_LINEAR
+            resized = cv2.resize(crop_rgb, IMAGE_SIZE, interpolation=interp_mode)
+            cnn_input = np.expand_dims(resized.astype(np.float32) / 255.0, axis=0)
+            cnn_probs = predictor._infer_cnn(cnn_input)
+
+    if lm_probs is not None and cnn_probs is not None:
+        probs = predictor.fuse_probabilities(lm_probs, cnn_probs, n_hands)
+        active_mode = mode_label
+    elif lm_probs is not None:
+        probs = predictor._apply_hand_count_mask(lm_probs, n_hands)
+        active_mode = "Landmarks"
+    else:
+        probs = predictor._apply_hand_count_mask(cnn_probs, n_hands)
+        active_mode = "CNN (Hand-Crop)"
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    top_indices = np.argsort(probs)[::-1][:3]
+    top3 = [
+        {"label": class_names[int(i)], "confidence": float(probs[int(i)])}
+        for i in top_indices
+    ]
+    best = top3[0]
+    return jsonify(
+        {
+            "label": best["label"],
+            "confidence": best["confidence"],
+            "uncertain": best["confidence"] < threshold,
+            "hands_detected": n_hands,
+            "mode": f"{active_mode} ({'2-Hand Only' if n_hands >= 2 else '1-Hand Only'})",
+            "top3": top3,
+            "probs": [float(p) for p in probs],
+            "class_names": class_names,
+            "landmarks": raw_hands[:n_hands],
+            "crop_box": meta.get("crop_box"),
+            "latency_ms": round(latency_ms, 1),
+        }
+    )
+
+
 @app.post("/api/predict")
 def api_predict():
+    try:
+        threshold = float(request.args.get("threshold", 0.45))
+    except (TypeError, ValueError):
+        threshold = 0.45
+    threshold = max(0.0, min(1.0, threshold))
+
+    # Fast path: browser already extracted landmarks with MediaPipe JS (no server MediaPipe / libGLESv2 needed)
+    meta_raw = request.form.get("meta")
+    if meta_raw:
+        try:
+            meta = json.loads(meta_raw)
+        except json.JSONDecodeError:
+            return jsonify({"error": "Invalid JSON in 'meta' field."}), 400
+        crop_rgb = None
+        if "image" in request.files:
+            raw = request.files["image"].read()
+            if raw:
+                bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    crop_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        try:
+            return _predict_from_browser_landmarks(meta, crop_rgb, threshold)
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 500
+
+    # Fallback path: raw image upload without browser landmarks (uses server MediaPipe when available)
     if "image" not in request.files:
         return jsonify({"error": "No valid image file provided under field 'image'."}), 400
     raw = request.files["image"].read()
@@ -641,11 +770,6 @@ def api_predict():
         h, w = bgr.shape[:2]
 
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    try:
-        threshold = float(request.args.get("threshold", 0.45))
-    except (TypeError, ValueError):
-        threshold = 0.45
-    threshold = max(0.0, min(1.0, threshold))
 
     t0 = time.perf_counter()
     try:

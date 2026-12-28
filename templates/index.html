@@ -164,7 +164,6 @@
     .top3-head { display: flex; justify-content: space-between; gap: 8px; }
     .top3-bar { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
     .top3-bar > div { height: 100%; background: var(--accent-2); }
-    .status-note { font-size: 0.82rem; color: var(--muted); line-height: 1.45; }
     .error { color: var(--danger); font-size: 0.85rem; min-height: 1.1rem; }
   </style>
 </head>
@@ -226,13 +225,19 @@
     </aside>
   </main>
 
-  <script>
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs";
+
     const CONNECTIONS = [
       [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
       [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
       [13,17],[17,18],[18,19],[19,20],[0,17]
     ];
 
+    const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm";
+    const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+    const stage = document.getElementById("stage");
     const video = document.getElementById("video");
     const previewImg = document.getElementById("previewImg");
     const overlay = document.getElementById("overlay");
@@ -251,18 +256,43 @@
     const latencyBadge = document.getElementById("latencyBadge");
     const errorBox = document.getElementById("errorBox");
 
-    const captureCanvas = document.createElement("canvas");
-    const captureCtx = captureCanvas.getContext("2d");
+    const cropCanvas = document.createElement("canvas");
+    cropCanvas.width = 224;
+    cropCanvas.height = 224;
+    const cropCtx = cropCanvas.getContext("2d");
 
+    let videoLandmarker = null;
+    let imageLandmarker = null;
     let stream = null;
     let running = false;
+    let rafId = null;
     let inFlight = false;
-    let timerId = null;
+    let lastSendTime = 0;
+    let lastVideoTime = -1;
     let emaProbs = null;
     let lastHandCount = 0;
-    let noHandCount = 0;
+    let previewUrl = null;
     const EMA_ALPHA = 0.4;
     const THRESHOLD = 0.45;
+    const SEND_INTERVAL_MS = 220;
+
+    async function ensureLandmarker(mode) {
+      if (mode === "VIDEO" && videoLandmarker) return videoLandmarker;
+      if (mode === "IMAGE" && imageLandmarker) return imageLandmarker;
+      modeBadge.textContent = "Mode: Loading hand detector…";
+      const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+      const lm = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MODEL_URL, delegate: "CPU" },
+        runningMode: mode,
+        numHands: 2,
+        minHandDetectionConfidence: 0.4,
+        minHandPresenceConfidence: 0.4,
+        minTrackingConfidence: 0.4,
+      });
+      if (mode === "VIDEO") videoLandmarker = lm;
+      else imageLandmarker = lm;
+      return lm;
+    }
 
     function syncMirror() {
       video.classList.toggle("mirrored", mirrorToggle.checked);
@@ -277,7 +307,31 @@
     window.addEventListener("resize", resizeOverlay);
     resizeOverlay();
 
-    function drawOverlay(data, mirrored) {
+    function computeCropBox(landmarksList, frameW, frameH) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const hand of landmarksList) {
+        for (const pt of hand) {
+          const px = pt.x * frameW;
+          const py = pt.y * frameH;
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+      }
+      const padRatio = landmarksList.length >= 2 ? 0.35 : 0.55;
+      const cx = 0.5 * (minX + maxX);
+      const cy = 0.5 * (minY + maxY);
+      const side = Math.max(maxX - minX, maxY - minY, 64) * (1 + 2 * padRatio);
+      const half = 0.5 * side;
+      const x1 = Math.max(0, Math.round(cx - half));
+      const y1 = Math.max(0, Math.round(cy - half));
+      const x2 = Math.min(frameW, Math.round(cx + half));
+      const y2 = Math.min(frameH, Math.round(cy + half));
+      return { x1, y1, x2, y2 };
+    }
+
+    function drawOverlay(landmarksList, cropBoxNorm, mirrored) {
       resizeOverlay();
       const w = overlay.width;
       const h = overlay.height;
@@ -286,23 +340,21 @@
       const mapX = (x) => (mirrored ? (1 - x) : x) * w;
       const mapY = (y) => y * h;
 
-      if (data.crop_box) {
-        const x1 = mapX(data.crop_box.x1);
-        const x2 = mapX(data.crop_box.x2);
+      if (cropBoxNorm) {
+        const x1 = mapX(cropBoxNorm.x1);
+        const x2 = mapX(cropBoxNorm.x2);
         const left = Math.min(x1, x2);
-        const top = mapY(data.crop_box.y1);
-        const bw = Math.abs(x2 - x1);
-        const bh = mapY(data.crop_box.y2) - top;
+        const top = mapY(cropBoxNorm.y1);
         ctx.strokeStyle = "rgba(245, 185, 66, 0.85)";
         ctx.lineWidth = 2;
-        ctx.strokeRect(left, top, bw, bh);
+        ctx.strokeRect(left, top, Math.abs(x2 - x1), mapY(cropBoxNorm.y2) - top);
       }
 
       const palette = [
         { bone: "#38d39f", dot: "#f97316" },
         { bone: "#38bdf8", dot: "#e879f9" },
       ];
-      (data.landmarks || []).forEach((hand, hIdx) => {
+      (landmarksList || []).forEach((hand, hIdx) => {
         const colors = palette[hIdx % palette.length];
         ctx.strokeStyle = colors.bone;
         ctx.lineWidth = 2.5;
@@ -321,6 +373,19 @@
       });
     }
 
+    function resetNoHand() {
+      emaProbs = null;
+      lastHandCount = 0;
+      modeBadge.textContent = "Mode: No Hand Detected";
+      handsBadge.textContent = "Hands: 0";
+      handsBadge.className = "badge";
+      predLabel.textContent = "Show a hand to predict";
+      predLabel.classList.remove("uncertain");
+      confText.textContent = "0.0%";
+      confBar.style.width = "0%";
+      top3El.textContent = "";
+    }
+
     function updateUI(data, useSmoothing) {
       errorBox.textContent = "";
       modeBadge.textContent = `Mode: ${data.mode}`;
@@ -329,27 +394,17 @@
       latencyBadge.textContent = `Latency: ${data.latency_ms} ms`;
 
       if (data.hands_detected === 0) {
-        emaProbs = null;
-        lastHandCount = 0;
-        noHandCount = 0;
-        predLabel.textContent = "Show a hand to predict";
-        predLabel.classList.remove("uncertain");
-        confText.textContent = "0.0%";
-        confBar.style.width = "0%";
-        top3El.innerHTML = "";
+        resetNoHand();
         return;
       }
 
       let top3 = data.top3 || [];
       if (useSmoothing && data.probs && data.class_names) {
-        noHandCount = 0;
         const bucket = data.hands_detected >= 2 ? 2 : 1;
         if (bucket !== lastHandCount) {
-          // Reset smoothing when switching between 1-hand and 2-hand mode
           emaProbs = null;
           lastHandCount = bucket;
         }
-
         if (!emaProbs || emaProbs.length !== data.probs.length) {
           emaProbs = data.probs.slice();
         } else {
@@ -366,18 +421,13 @@
       if (!top3.length) return;
       const best = top3[0];
       const uncertain = best.confidence < THRESHOLD;
-      const pct = `${(best.confidence * 100).toFixed(1)}%`;
-
-      predLabel.textContent = (useSmoothing && data.hands_detected === 0 && !emaProbs)
-        ? "Show a hand to predict"
-        : (uncertain ? `Uncertain: ${best.label}` : best.label);
-      predLabel.classList.toggle("uncertain", uncertain && data.hands_detected > 0);
-      confText.textContent = pct;
+      predLabel.textContent = uncertain ? `Uncertain: ${best.label}` : best.label;
+      predLabel.classList.toggle("uncertain", uncertain);
+      confText.textContent = `${(best.confidence * 100).toFixed(1)}%`;
       confBar.style.width = `${Math.min(100, best.confidence * 100)}%`;
 
       top3El.textContent = "";
       top3.forEach((item) => {
-        const pctVal = (item.confidence * 100).toFixed(1);
         const row = document.createElement("div");
         row.className = "top3-item";
         const head = document.createElement("div");
@@ -385,7 +435,7 @@
         const nameSpan = document.createElement("span");
         nameSpan.textContent = item.label;
         const pctSpan = document.createElement("span");
-        pctSpan.textContent = `${pctVal}%`;
+        pctSpan.textContent = `${(item.confidence * 100).toFixed(1)}%`;
         head.append(nameSpan, pctSpan);
         const bar = document.createElement("div");
         bar.className = "top3-bar";
@@ -397,9 +447,30 @@
       });
     }
 
-    async function sendBlob(blob, mirrored, useSmoothing) {
+    async function classifyHands(sourceEl, frameW, frameH, result, useSmoothing) {
+      const landmarksList = result.landmarks || [];
+      if (!landmarksList.length) {
+        resetNoHand();
+        return;
+      }
+
+      const crop = computeCropBox(landmarksList, frameW, frameH);
+      const cropBoxNorm = { x1: crop.x1 / frameW, y1: crop.y1 / frameH, x2: crop.x2 / frameW, y2: crop.y2 / frameH };
+      const handedness = (result.handedness || []).map((h) => (h && h[0] ? h[0].categoryName : ""));
+
+      cropCtx.drawImage(sourceEl, crop.x1, crop.y1, crop.x2 - crop.x1, crop.y2 - crop.y1, 0, 0, 224, 224);
+      const blob = await new Promise((resolve) => cropCanvas.toBlob(resolve, "image/jpeg", 0.8));
+
       const form = new FormData();
-      form.append("image", blob, "frame.jpg");
+      form.append("meta", JSON.stringify({
+        landmarks: landmarksList.map((h) => h.map((p) => ({ x: p.x, y: p.y, z: p.z }))),
+        handedness,
+        frame_width: frameW,
+        frame_height: frameH,
+        crop_box: cropBoxNorm,
+      }));
+      if (blob) form.append("image", blob, "crop.jpg");
+
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 15000);
       try {
@@ -410,42 +481,52 @@
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-        drawOverlay(data, mirrored);
         updateUI(data, useSmoothing);
       } finally {
         clearTimeout(timeout);
       }
     }
 
-    async function captureAndPredict() {
-      if (!running || inFlight || video.readyState < 2) return;
-      inFlight = true;
-      try {
+    function loop() {
+      if (!running) return;
+      if (video.readyState >= 2 && videoLandmarker && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const now = performance.now();
+        const result = videoLandmarker.detectForVideo(video, now);
+        const landmarksList = result.landmarks || [];
         const vw = video.videoWidth || 640;
         const vh = video.videoHeight || 480;
-        const scale = Math.min(1, 640 / Math.max(vw, vh));
-        captureCanvas.width = Math.round(vw * scale);
-        captureCanvas.height = Math.round(vh * scale);
-        captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+        const crop = landmarksList.length ? computeCropBox(landmarksList, vw, vh) : null;
+        const cropNorm = crop ? { x1: crop.x1 / vw, y1: crop.y1 / vh, x2: crop.x2 / vw, y2: crop.y2 / vh } : null;
+        drawOverlay(landmarksList, cropNorm, mirrorToggle.checked);
+        handsBadge.textContent = `Hands: ${landmarksList.length}`;
+        handsBadge.className = "badge " + (landmarksList.length >= 2 ? "two" : landmarksList.length === 1 ? "ok" : "");
 
-        const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, "image/jpeg", 0.8));
-        if (blob) await sendBlob(blob, mirrorToggle.checked, true);
-      } catch (err) {
-        errorBox.textContent = err.name === "AbortError" ? "Request timed out — retrying…" : err.message;
-      } finally {
-        inFlight = false;
+        if (!landmarksList.length) {
+          resetNoHand();
+        } else if (!inFlight && now - lastSendTime >= SEND_INTERVAL_MS) {
+          inFlight = true;
+          lastSendTime = now;
+          classifyHands(video, vw, vh, result, true)
+            .catch((err) => {
+              errorBox.textContent = err.name === "AbortError" ? "Request timed out — retrying…" : err.message;
+            })
+            .finally(() => { inFlight = false; });
+        }
       }
+      rafId = requestAnimationFrame(loop);
     }
 
     async function startCamera() {
       errorBox.textContent = "";
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         errorBox.textContent =
-          "Camera requires a secure context (https:// or http://localhost:8000). " +
-          "Open http://localhost:8000 locally, deploy on Render (HTTPS), or use Upload Image.";
+          "Camera requires a secure context (https:// or http://127.0.0.1:8000).";
         return;
       }
       try {
+        startBtn.disabled = true;
+        await ensureLandmarker("VIDEO");
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
           audio: false,
@@ -453,25 +534,28 @@
         video.srcObject = stream;
         await video.play();
         if (video.videoWidth && video.videoHeight) {
-          document.getElementById("stage").style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+          stage.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
         }
         video.style.display = "block";
         previewImg.style.display = "none";
         placeholder.style.display = "none";
         syncMirror();
         emaProbs = null;
+        lastHandCount = 0;
+        lastVideoTime = -1;
         running = true;
-        startBtn.disabled = true;
         stopBtn.disabled = false;
-        timerId = setInterval(captureAndPredict, 220);
+        modeBadge.textContent = "Mode: Live Camera";
+        rafId = requestAnimationFrame(loop);
       } catch (err) {
+        startBtn.disabled = false;
         errorBox.textContent = `Camera error: ${err.message}`;
       }
     }
 
     function stopCamera() {
       running = false;
-      if (timerId) { clearInterval(timerId); timerId = null; }
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
       if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
       video.srcObject = null;
       video.style.display = "none";
@@ -484,27 +568,33 @@
     startBtn.addEventListener("click", startCamera);
     stopBtn.addEventListener("click", stopCamera);
 
-    let previewUrl = null;
     fileInput.addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
       stopCamera();
+      errorBox.textContent = "";
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       previewUrl = URL.createObjectURL(file);
-      previewImg.onload = () => {
-        if (previewImg.naturalWidth && previewImg.naturalHeight) {
-          document.getElementById("stage").style.aspectRatio =
-            `${previewImg.naturalWidth} / ${previewImg.naturalHeight}`;
-        }
-        resizeOverlay();
-      };
-      previewImg.src = previewUrl;
       previewImg.style.display = "block";
       placeholder.style.display = "none";
       emaProbs = null;
       lastHandCount = 0;
       try {
-        await sendBlob(file, false, false);
+        await new Promise((resolve, reject) => {
+          previewImg.onload = resolve;
+          previewImg.onerror = () => reject(new Error("Could not load image."));
+          previewImg.src = previewUrl;
+        });
+        const w = previewImg.naturalWidth;
+        const h = previewImg.naturalHeight;
+        if (w && h) stage.style.aspectRatio = `${w} / ${h}`;
+        const lm = await ensureLandmarker("IMAGE");
+        const result = lm.detect(previewImg);
+        const landmarksList = result.landmarks || [];
+        const crop = landmarksList.length ? computeCropBox(landmarksList, w, h) : null;
+        const cropNorm = crop ? { x1: crop.x1 / w, y1: crop.y1 / h, x2: crop.x2 / w, y2: crop.y2 / h } : null;
+        drawOverlay(landmarksList, cropNorm, false);
+        await classifyHands(previewImg, w, h, result, false);
       } catch (err) {
         errorBox.textContent = err.message;
       }
