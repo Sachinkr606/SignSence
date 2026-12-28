@@ -24,11 +24,20 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import cv2
-import mediapipe as mp
 import numpy as np
-import tensorflow as tf
 from flask import Flask, jsonify, render_template, request
-from mediapipe.tasks.python import vision
+
+
+def _make_tflite_interpreter(model_path: str, num_threads: int = 2):
+    """Prefer lightweight LiteRT interpreter (for Render 512MB RAM); fall back to TF Lite."""
+    try:
+        from ai_edge_litert.interpreter import Interpreter
+
+        return Interpreter(model_path=model_path, num_threads=num_threads)
+    except ImportError:
+        import tensorflow as tf
+
+        return tf.lite.Interpreter(model_path=model_path, num_threads=num_threads)
 
 # MediaPipe hand landmark indices & feature helpers
 _WRIST = 0
@@ -256,7 +265,7 @@ def load_classifiers():
     cnn_tflite = None
     cnn_model = None
     if CNN_TFLITE_PATH.is_file():
-        interp = tf.lite.Interpreter(model_path=str(CNN_TFLITE_PATH), num_threads=4)
+        interp = _make_tflite_interpreter(str(CNN_TFLITE_PATH), num_threads=2)
         interp.allocate_tensors()
         in_shape = tuple(interp.get_input_details()[0]["shape"][1:])
         out_dim = int(interp.get_output_details()[0]["shape"][-1])
@@ -264,6 +273,8 @@ def load_classifiers():
             cnn_tflite = interp
 
     if cnn_tflite is None:
+        import tensorflow as tf
+
         if not CNN_MODEL_PATH.is_file():
             raise FileNotFoundError(f"CNN model file not found: {CNN_MODEL_PATH}")
         cnn_model = tf.keras.models.load_model(CNN_MODEL_PATH, compile=False)
@@ -279,7 +290,7 @@ def load_classifiers():
 
     landmark_backend = None
     if LANDMARK_TFLITE_PATH.is_file():
-        lm_interp = tf.lite.Interpreter(model_path=str(LANDMARK_TFLITE_PATH), num_threads=2)
+        lm_interp = _make_tflite_interpreter(str(LANDMARK_TFLITE_PATH), num_threads=2)
         lm_interp.allocate_tensors()
         lm_in = tuple(lm_interp.get_input_details()[0]["shape"][1:])
         lm_out = int(lm_interp.get_output_details()[0]["shape"][-1])
@@ -287,6 +298,8 @@ def load_classifiers():
             landmark_backend = lm_interp
 
     if landmark_backend is None and LANDMARK_MODEL_PATH.is_file():
+        import tensorflow as tf
+
         lm = tf.keras.models.load_model(LANDMARK_MODEL_PATH, compile=False)
         if (
             tuple(lm.input_shape[1:]) == (TOTAL_LANDMARK_FEAT_DIM,)
@@ -326,12 +339,14 @@ class HybridPredictor:
         }
         self.landmark_weight = landmark_weight
 
-        if isinstance(cnn_backend, tf.lite.Interpreter):
+        if hasattr(cnn_backend, "get_input_details"):
             self._cnn_tflite = cnn_backend
             self._cnn_in_idx = cnn_backend.get_input_details()[0]["index"]
             self._cnn_out_idx = cnn_backend.get_output_details()[0]["index"]
             self._infer_cnn = self._infer_cnn_tflite
         else:
+            import tensorflow as tf
+
             self._cnn_tflite = None
 
             @tf.function(
@@ -346,12 +361,14 @@ class HybridPredictor:
         if landmark_backend is None:
             self._lm_tflite = None
             self._infer_lm = None
-        elif isinstance(landmark_backend, tf.lite.Interpreter):
+        elif hasattr(landmark_backend, "get_input_details"):
             self._lm_tflite = landmark_backend
             self._lm_in_idx = landmark_backend.get_input_details()[0]["index"]
             self._lm_out_idx = landmark_backend.get_output_details()[0]["index"]
             self._infer_lm = self._infer_lm_tflite
         else:
+            import tensorflow as tf
+
             self._lm_tflite = None
 
             @tf.function(
@@ -541,19 +558,23 @@ app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024  # 8 MB upload limit
 _STATE_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
 _PREDICTOR: HybridPredictor | None = None
-_HANDS: vision.HandLandmarker | None = None
+_HANDS = None
+_MP = None
 _CLASS_NAMES: list[str] = []
 _MODE_LABEL: str = "uninitialized"
 
 
 def _get_runtime():
-    global _PREDICTOR, _HANDS, _CLASS_NAMES, _MODE_LABEL
-    if _PREDICTOR is not None and _HANDS is not None:
-        return _PREDICTOR, _HANDS, _CLASS_NAMES, _MODE_LABEL
+    global _PREDICTOR, _HANDS, _MP, _CLASS_NAMES, _MODE_LABEL
+    if _PREDICTOR is not None and _HANDS is not None and _MP is not None:
+        return _PREDICTOR, _HANDS, _MP, _CLASS_NAMES, _MODE_LABEL
 
     with _STATE_LOCK:
-        if _PREDICTOR is not None and _HANDS is not None:
-            return _PREDICTOR, _HANDS, _CLASS_NAMES, _MODE_LABEL
+        if _PREDICTOR is not None and _HANDS is not None and _MP is not None:
+            return _PREDICTOR, _HANDS, _MP, _CLASS_NAMES, _MODE_LABEL
+
+        import mediapipe as mp
+        from mediapipe.tasks.python import vision
 
         ensure_hand_landmarker_model()
         cnn_backend, landmark_backend, class_names = load_classifiers()
@@ -574,8 +595,9 @@ def _get_runtime():
         _CLASS_NAMES = class_names
         _PREDICTOR = predictor
         _HANDS = hands
+        _MP = mp
         _MODE_LABEL = "Hybrid (LM+CNN)" if landmark_backend is not None else "CNN (Hand-Crop)"
-        return _PREDICTOR, _HANDS, _CLASS_NAMES, _MODE_LABEL
+        return _PREDICTOR, _HANDS, _MP, _CLASS_NAMES, _MODE_LABEL
 
 
 @app.get("/")
@@ -627,10 +649,10 @@ def api_predict():
 
     t0 = time.perf_counter()
     try:
-        predictor, hands, class_names, mode_label = _get_runtime()
+        predictor, hands, mp_mod, class_names, mode_label = _get_runtime()
         with _INFER_LOCK:
             result = hands.detect(
-                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                mp_mod.Image(image_format=mp_mod.ImageFormat.SRGB, data=rgb)
             )
             valid_hands, valid_handed = filter_valid_hands(result, min_score=0.45)
             n_hands = len(valid_hands)
@@ -697,6 +719,8 @@ def api_predict():
 # Optional local desktop webcam mode (--webcam)
 # ---------------------------------------------------------------------------
 def draw_landmarks(img, hand_landmarks, crop_box=None):
+    from mediapipe.tasks.python import vision
+
     h, w = img.shape[:2]
     connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
 
@@ -726,6 +750,9 @@ def run_webcam(
     smooth_alpha: float = 0.45,
     mirror: bool = False,
 ):
+    import mediapipe as mp
+    from mediapipe.tasks.python import vision
+
     cnn_model, landmark_model, class_names = load_classifiers()
     predictor = HybridPredictor(cnn_model, landmark_model, class_names=class_names)
     ensure_hand_landmarker_model()
