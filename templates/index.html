@@ -281,14 +281,20 @@
       if (mode === "IMAGE" && imageLandmarker) return imageLandmarker;
       modeBadge.textContent = "Mode: Loading hand detector…";
       const vision = await FilesetResolver.forVisionTasks(WASM_URL);
-      const lm = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: MODEL_URL, delegate: "CPU" },
+      const makeOpts = (delegate) => ({
+        baseOptions: { modelAssetPath: MODEL_URL, delegate },
         runningMode: mode,
         numHands: 2,
-        minHandDetectionConfidence: 0.4,
-        minHandPresenceConfidence: 0.4,
-        minTrackingConfidence: 0.4,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
       });
+      let lm;
+      try {
+        lm = await HandLandmarker.createFromOptions(vision, makeOpts("GPU"));
+      } catch {
+        lm = await HandLandmarker.createFromOptions(vision, makeOpts("CPU"));
+      }
       if (mode === "VIDEO") videoLandmarker = lm;
       else imageLandmarker = lm;
       return lm;
@@ -458,28 +464,36 @@
       const cropBoxNorm = { x1: crop.x1 / frameW, y1: crop.y1 / frameH, x2: crop.x2 / frameW, y2: crop.y2 / frameH };
       const handedness = (result.handedness || []).map((h) => (h && h[0] ? h[0].categoryName : ""));
 
-      const form = new FormData();
-      form.append("meta", JSON.stringify({
+      const payload = {
         landmarks: landmarksList.map((h) => h.map((p) => ({ x: p.x, y: p.y, z: p.z }))),
         handedness,
         frame_width: frameW,
         frame_height: frameH,
         crop_box: cropBoxNorm,
-      }));
-      if (includeImage) {
-        cropCtx.drawImage(sourceEl, crop.x1, crop.y1, crop.x2 - crop.x1, crop.y2 - crop.y1, 0, 0, 224, 224);
-        const blob = await new Promise((resolve) => cropCanvas.toBlob(resolve, "image/jpeg", 0.8));
-        if (blob) form.append("image", blob, "crop.jpg");
-      }
-
+      };
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 15000);
       try {
-        const resp = await fetch(`/api/predict?threshold=${THRESHOLD}`, {
-          method: "POST",
-          body: form,
-          signal: ctrl.signal,
-        });
+        let resp;
+        if (includeImage) {
+          const form = new FormData();
+          form.append("meta", JSON.stringify(payload));
+          cropCtx.drawImage(sourceEl, crop.x1, crop.y1, crop.x2 - crop.x1, crop.y2 - crop.y1, 0, 0, 224, 224);
+          const blob = await new Promise((resolve) => cropCanvas.toBlob(resolve, "image/jpeg", 0.8));
+          if (blob) form.append("image", blob, "crop.jpg");
+          resp = await fetch(`/api/predict?threshold=${THRESHOLD}`, {
+            method: "POST",
+            body: form,
+            signal: ctrl.signal,
+          });
+        } else {
+          resp = await fetch(`/api/predict?threshold=${THRESHOLD}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: ctrl.signal,
+          });
+        }
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
         updateUI(data, useSmoothing);

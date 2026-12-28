@@ -731,6 +731,15 @@ def api_predict():
 
     # Fast path: browser already extracted landmarks with MediaPipe JS (no server MediaPipe / libGLESv2 needed)
     meta_raw = request.form.get("meta")
+    if request.is_json:
+        meta = request.get_json(silent=True)
+        if not isinstance(meta, dict):
+            return jsonify({"error": "Invalid JSON body."}), 400
+        try:
+            return _predict_from_browser_landmarks(meta, None, threshold)
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 500
+
     if meta_raw:
         try:
             meta = json.loads(meta_raw)
